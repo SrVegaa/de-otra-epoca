@@ -12,7 +12,7 @@ function applyFilter(){
 search?.addEventListener('input',applyFilter);
 (async()=>{
   try{
-    const r=await fetch(SUPABASE_URL+'/rest/v1/stories?status=eq.approved&select=id,title,excerpt,author_mode,author_name,published_at,source_kind,story_number&order=published_at.desc',{headers});
+    const r=await fetch(SUPABASE_URL+'/rest/v1/stories?status=eq.approved&select=id,title,excerpt,author_mode,author_name,published_at,source_kind,story_number,photo_paths&order=published_at.desc',{headers});
     if(!r.ok) throw new Error();
     const stories=await r.json();
     const official=stories.filter(story=>story.source_kind==='official').sort((a,b)=>(a.story_number||999)-(b.story_number||999));
@@ -27,6 +27,8 @@ search?.addEventListener('input',applyFilter);
       const author=document.createElement('small'); author.textContent='Autor: '+(story.author_mode==='anonymous'||!story.author_name?'Anónimo':story.author_name);
       text.append(title,author);
       const excerpt=document.createElement('em'); excerpt.textContent=story.excerpt||'Un recuerdo compartido por un lector.';
+      const path=Array.isArray(story.photo_paths)?story.photo_paths[0]:null;
+      if(path){const img=document.createElement('img');img.src=SUPABASE_URL+'/storage/v1/object/public/story-published/'+path.split('/').map(encodeURIComponent).join('/');img.alt='';img.loading='lazy';img.addEventListener('error',()=>img.remove());a.append(img);}
       a.append(number,text,excerpt); list.appendChild(a);
     });
     applyFilter();
@@ -34,3 +36,5 @@ search?.addEventListener('input',applyFilter);
     const p=document.querySelector('#stories-message'); if(p)p.textContent='Las historias de lectores volverán a estar disponibles en unos minutos.';
   }
 })();
+// Reutilizar la portada original de las historias estáticas.
+for(const card of document.querySelectorAll('.contents-card:not(.community-story)')){if(card.querySelector('img'))continue;const href=card.getAttribute('href');if(!href)continue;fetch(href).then(r=>{if(!r.ok)throw Error();return r.text()}).then(html=>{const doc=new DOMParser().parseFromString(html,'text/html');const original=doc.querySelector('.story-photo,.story-figure-main img,.story-figure img');if(!original)return;const img=document.createElement('img');img.src=original.getAttribute('src');img.alt='';img.loading='lazy';img.addEventListener('error',()=>img.remove());card.prepend(img)}).catch(()=>{});}
