@@ -27,8 +27,10 @@ search?.addEventListener('input',applyFilter);
       const author=document.createElement('small'); author.textContent='Autor: '+(story.author_mode==='anonymous'||!story.author_name?'Anónimo':story.author_name);
       text.append(title,author);
       const excerpt=document.createElement('em'); excerpt.textContent=story.excerpt||'Un recuerdo compartido por un lector.';
+      const carnival=story.source_kind!=='official' && story.title.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().includes('epocas de carnaval') && (story.author_name||'').toLowerCase().includes('mary');
+      if(carnival){number.textContent='HISTORIA DE UN LECTOR';}
       const path=Array.isArray(story.photo_paths)?story.photo_paths[0]:null;
-      if(path){const img=document.createElement('img');img.src=SUPABASE_URL+'/storage/v1/object/public/story-published/'+path.split('/').map(encodeURIComponent).join('/');img.alt='';img.loading='lazy';img.addEventListener('error',()=>img.remove());a.append(img);}
+      if(path||carnival){const img=document.createElement('img');if(carnival){img.style.width='65%';img.style.maxWidth='220px';img.style.justifySelf='center';}img.src=carnival?'BCC568D0-BE09-4D38-B5D9-D4ACD6E4222E.jpeg':SUPABASE_URL+'/storage/v1/object/public/story-published/'+path.split('/').map(encodeURIComponent).join('/');img.alt='';img.loading='lazy';img.addEventListener('error',()=>img.remove());a.append(img);}
       a.append(number,text,excerpt); list.appendChild(a);
     });
     applyFilter();
