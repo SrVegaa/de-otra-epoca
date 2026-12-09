@@ -85,9 +85,10 @@ async function buildNavigation() {
         body.appendChild(paragraph);
       });
 
-    (story.photo_paths || []).forEach((path, index) => {
+    const carnival=story.source_kind!=='official' && story.title.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().includes('epocas de carnaval') && (story.author_name||'').toLowerCase().includes('mary');
+    (carnival ? ['BCC568D0-BE09-4D38-B5D9-D4ACD6E4222E.jpeg', ...(story.photo_paths || [])] : (story.photo_paths || [])).forEach((path, index) => {
       const image = document.createElement('img');
-      image.src = `${URL}/storage/v1/object/public/story-published/${path}`;
+      image.src = carnival && index===0 ? path : `${URL}/storage/v1/object/public/story-published/${path}`;
       image.alt = `Fotografía de ${story.title}`;
       image.loading = 'lazy';
       if (showPhotosFull) {
