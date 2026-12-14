@@ -15,7 +15,6 @@ const descriptionInput = document.querySelector('#postcard-description');
 const uploadStatus = document.querySelector('#upload-status');
 const reactionButtons = new Map();
 let offset = 0;
-let currentPostcard = null;
 let loading = false;
 const visitStarted = Date.now();
 
@@ -34,7 +33,7 @@ function visitorToken() {
 }
 
 function cassetteIcon() {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const svg = document.createElementNS('http://www.w3.org/3000/svg', 'svg');
   svg.setAttribute('class', 'cassette-icon');
   svg.setAttribute('viewBox', '0 0 64 46');
   svg.setAttribute('aria-hidden', 'true');
@@ -96,10 +95,9 @@ function imageUrl(path) {
   return supabase.storage.from('postcards-published').getPublicUrl(path).data.publicUrl;
 }
 
-function openPhoto(postcard) {
-  currentPostcard = postcard;
+function openPhoto(postcard, path) {
   const image = document.querySelector('#dialog-photo');
-  image.src = imageUrl(postcard.published_image_path);
+  image.src = imageUrl(path);
   image.alt = `Postal compartida por ${postcard.display_name || 'un visitante'}`;
   document.querySelector('#dialog-title').textContent = postcard.display_name || 'Un recuerdo compartido';
   document.querySelector('#dialog-description').textContent = postcard.description;
@@ -110,10 +108,21 @@ function openPhoto(postcard) {
   const button = makeReactionButton(postcard);
   button.classList.add('dialog-reaction');
   old.replaceWith(button);
-  const matching = (reactionButtons.get(postcard.id) || []).filter(el => el !== button);
-  reactionButtons.set(postcard.id, [...matching, button]);
-  const cardButton = grid.querySelector(`[data-postcard-id="${postcard.id}"] .cassette-reaction`);
-  if (cardButton) button.setAttribute('aria-pressed', cardButton.getAttribute('aria-pressed') || 'false');
+  const buttons = reactionButtons.get(postcard.id).filter(el => el.isConnected);
+  reactionButtons.set(postcard.id, buttons);
+  const cardButton = buttons[0];
+  if (cardButton !== button) {
+    const reacted = cardButton.getAttribute('aria-pressed') === 'true';
+    button.setAttribute('aria-pressed', String(reacted));
+    button.classList.toggle('is-reacted', reacted);
+    const counter = button.querySelector('.cassette-count');
+    const cardCounter = cardButton.querySelector('.cassette-count');
+    counter.textContent = cardCounter.textContent;
+    counter.setAttribute('aria-label', cardCounter.getAttribute('aria-label'));
+  }
+  photoDialog.addEventListener('close', () => {
+    reactionButtons.set(postcard.id, reactionButtons.get(postcard.id).filter(el => el !== button));
+  }, { once: true });
   photoDialog.showModal();
 }
 
@@ -122,17 +131,24 @@ function renderPostcard(postcard, index) {
   card.className = 'postcard';
   card.dataset.postcardId = postcard.id;
   card.style.setProperty('--tilt', `${[-0.65, 0.45, -0.25, 0.7][index % 4]}deg`);
-  const imageButton = document.createElement('button');
-  imageButton.className = 'postcard-photo-button';
-  imageButton.type = 'button';
-  imageButton.setAttribute('aria-label', `Ver en grande: ${postcard.description}`);
-  const image = document.createElement('img');
-  image.src = imageUrl(postcard.published_image_path);
-  image.alt = postcard.description;
-  image.loading = index < 8 ? 'eager' : 'lazy';
-  image.decoding = 'async';
-  imageButton.append(image);
-  imageButton.addEventListener('click', () => openPhoto(postcard));
+  const paths = [postcard.published_image_path, ...postcard.extra_published_image_paths].filter(Boolean);
+  const photos = document.createElement('div');
+  photos.className = 'postcard-photos';
+  if (paths.length > 1) photos.classList.add('has-grid');
+  paths.forEach((path, photoIndex) => {
+    const imageButton = document.createElement('button');
+    imageButton.className = 'postcard-photo-button';
+    imageButton.type = 'button';
+    imageButton.setAttribute('aria-label', `Ampliar foto ${photoIndex + 1} de ${paths.length}: ${postcard.description}`);
+    const image = document.createElement('img');
+    image.src = imageUrl(path);
+    image.alt = `Foto ${photoIndex + 1} de la postal de ${postcard.display_name}`;
+    image.loading = index < 8 ? 'eager' : 'lazy';
+    image.decoding = 'async';
+    imageButton.append(image);
+    imageButton.addEventListener('click', () => openPhoto(postcard, path));
+    photos.append(imageButton);
+  });
   const copy = document.createElement('div');
   copy.className = 'postcard-copy';
   const description = document.createElement('p');
@@ -146,7 +162,7 @@ function renderPostcard(postcard, index) {
   year.textContent = postcard.approximate_year || '';
   meta.append(author, year);
   copy.append(description, meta, makeReactionButton(postcard));
-  card.append(imageButton, copy);
+  card.append(photos, copy);
   return card;
 }
 
@@ -170,7 +186,7 @@ async function loadPostcards() {
   try {
     const { data, error } = await supabase
       .from('postcards')
-      .select('id,description,approximate_year,display_name,published_image_path,reaction_count,published_at')
+      .select('id,description,approximate_year,display_name,published_image_path,extra_published_image_paths,reaction_count,published_at')
       .eq('status', 'approved')
       .not('published_at', 'is', null)
       .order('published_at', { ascending: false })
@@ -223,18 +239,35 @@ document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('c
 moreButton.addEventListener('click', loadPostcards);
 descriptionInput.addEventListener('input', () => document.querySelector('#description-count').textContent = descriptionInput.value.length);
 
-let previewObjectUrl = null;
+const preview = document.querySelector('#upload-preview');
+const fileLabel = document.querySelector('#file-label');
+const emptyFileLabel = fileLabel.textContent;
+let previewUrls = [];
+
+function updatePreviews(files) {
+  preview.replaceChildren();
+  previewUrls.forEach(url => URL.revokeObjectURL(url));
+  previewUrls = files.map(file => URL.createObjectURL(file));
+  previewUrls.forEach((url, index) => {
+    const image = document.createElement('img');
+    image.src = url;
+    image.alt = `Vista previa de la foto ${index + 1}`;
+    preview.append(image);
+  });
+  preview.hidden = files.length === 0;
+  fileLabel.textContent = files.length ? `${files.length} ${files.length === 1 ? 'foto elegida' : 'fotos elegidas'}` : emptyFileLabel;
+}
+
 photoInput.addEventListener('change', () => {
-  const file = photoInput.files?.[0];
-  const preview = document.querySelector('#upload-preview');
-  if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
-  previewObjectUrl = null;
-  preview.hidden = !file;
-  if (!file) return;
-  document.querySelector('#file-label').textContent = file.name;
-  previewObjectUrl = URL.createObjectURL(file);
-  document.querySelector('#preview-image').src = previewObjectUrl;
+  const files = Array.from(photoInput.files);
   setUploadMessage('');
+  if (files.length > 3) {
+    photoInput.value = '';
+    updatePreviews([]);
+    setUploadMessage('Elegí hasta tres fotos por postal.', 'error');
+    return;
+  }
+  updatePreviews(files);
 });
 
 function decodeImage(file) {
@@ -276,14 +309,16 @@ form.addEventListener('submit', async event => {
   const description = String(formData.get('description') || '').trim();
   const year = String(formData.get('year') || '').trim();
   if (!name || !description || !formData.get('consent')) return setUploadMessage('Completá tu nombre, la descripción y la confirmación de permiso.', 'error');
-  if (description.length > 200) return setUploadMessage('La descripción puede tener hasta 200 caracteres.', 'error');
+  if (description.length > 300) return setUploadMessage('La descripción puede tener hasta 300 caracteres.', 'error');
   if (year && (!/^\d{4}$/.test(year) || Number(year) < 1900 || Number(year) > 2100)) return setUploadMessage('Escribí un año aproximado válido o dejalo vacío.', 'error');
   if (formData.get('website')) return;
   if (Date.now() - visitStarted < 2500) return setUploadMessage('Esperá un momento y volvé a enviar la foto.', 'error');
+  const files = Array.from(photoInput.files);
+  if (files.length < 1 || files.length > 3) return setUploadMessage('Elegí de una a tres fotos por postal.', 'error');
   button.disabled = true;
-  setUploadMessage('Preparando la fotografía…');
+  photoInput.disabled = true;
+  setUploadMessage('Preparando las fotos…');
   try {
-    const optimized = await optimizeImage(photoInput.files?.[0]);
     const payload = new FormData();
     payload.set('action', 'submit');
     payload.set('visitorToken', visitorToken());
@@ -293,22 +328,22 @@ form.addEventListener('submit', async event => {
     payload.set('consent', 'true');
     payload.set('website', String(formData.get('website') || ''));
     payload.set('elapsedMs', String(Date.now() - visitStarted));
-    payload.set('image', optimized, 'postal.jpg');
+    for (const file of files) {
+      payload.append('image', await optimizeImage(file), 'postal.jpg');
+    }
     setUploadMessage('Enviando tu recuerdo para revisión…');
     const { data, error } = await supabase.functions.invoke('postcards', { body: payload });
     if (error) throw new Error(data?.error || await functionErrorMessage(error, 'No pudimos enviar la fotografía.'));
     if (!data?.ok) throw new Error(data?.error || 'No pudimos enviar la fotografía.');
     form.reset();
-    document.querySelector('#file-label').textContent = 'Elegí una fotografía';
     document.querySelector('#description-count').textContent = '0';
-    document.querySelector('#upload-preview').hidden = true;
-    if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
-    previewObjectUrl = null;
+    updatePreviews([]);
     setUploadMessage('¡Listo! La postal quedó pendiente de aprobación. Cuando la aprobemos, va a aparecer en la galería.', 'success');
   } catch (error) {
     setUploadMessage(error.message || 'No pudimos enviar la foto. Probá nuevamente.', 'error');
   } finally {
     button.disabled = false;
+    photoInput.disabled = false;
   }
 });
 

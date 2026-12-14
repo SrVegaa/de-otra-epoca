@@ -89,44 +89,56 @@ async function submitPostcard(req: Request, form: FormData) {
   const consent = String(form.get('consent') || '') === 'true';
   const visitor = cleanVisitorToken(form.get('visitorToken'));
   const elapsedMs = Number(form.get('elapsedMs') || 0);
-  const image = form.get('image');
+  const images = form.getAll('image');
 
   if (String(form.get('website') || '').trim()) throw new Error('No pudimos recibir este envío.');
-  if (elapsedMs < 2500) throw new Error('Esperá un momento y volvé a enviar la foto.');
-  if (!consent) throw new Error('Confirmá que tenés permiso para compartir la foto.');
-  if (!name || name.length > 60 || !description || description.length > 200) throw new Error('Revisá el nombre y la descripción.');
+  if (elapsedMs < 2500) throw new Error('Esperá un momento y volvé a enviar la postal.');
+  if (!consent) throw new Error('Confirmá que tenés permiso para compartir las fotos.');
+  if (!name || name.length > 60 || !description || description.length > 300) throw new Error('Revisá el nombre y la descripción.');
   const year = yearText ? Number(yearText) : null;
   if (yearText && (!Number.isInteger(year) || year! < 1900 || year! > 2100)) throw new Error('Escribí un año válido o dejalo vacío.');
-  if (!(image instanceof File)) throw new Error('Elegí una fotografía para enviar.');
-  if (image.size < 16 || image.size > 4 * 1024 * 1024) throw new Error('La foto optimizada debe pesar hasta 4 MB.');
-  if (!['image/jpeg', 'image/png', 'image/webp'].includes(image.type)) throw new Error('El archivo debe ser una imagen JPG, PNG o WebP válida.');
-  const imageBuffer = await image.arrayBuffer();
-  const bytes = new Uint8Array(imageBuffer);
-  if (!matchesImage(bytes, image.type)) throw new Error('El contenido del archivo no coincide con el formato de imagen declarado.');
+  if (images.length < 1 || images.length > 3) throw new Error('Elegí de una a tres fotos por postal.');
+  const validated: { buffer: ArrayBuffer; type: string }[] = [];
+  for (const image of images) {
+    if (!(image instanceof File)) throw new Error('Elegí archivos de imagen.');
+    if (image.size < 16 || image.size > 4 * 1024 * 1024) throw new Error('Cada foto optimizada debe pesar hasta 4 MB.');
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(image.type)) throw new Error('Cada foto debe ser una imagen JPG, PNG o WebP válida.');
+    const buffer = await image.arrayBuffer();
+    if (!matchesImage(new Uint8Array(buffer), image.type)) throw new Error('El contenido de una foto no coincide con el formato declarado.');
+    validated.push({ buffer, type: image.type });
+  }
 
   const ip = remoteIp(req);
   const ipIdentity = ip === 'unknown' ? `visitor:${visitor}` : `ip:${ip}`;
   await rateLimit(ipIdentity, 'submit', 5, 60 * 60);
   await rateLimit(`visitor:${visitor}`, 'submit-visitor', 3, 60 * 60);
 
-  const path = `incoming/${crypto.randomUUID()}.${image.type.split('/')[1]}`;
-  const { error: uploadError } = await service.storage.from(BUCKET_PENDING).upload(path, imageBuffer, {
-    contentType: image.type,
-    cacheControl: '3600',
-    upsert: false
-  });
-  if (uploadError) throw new Error('No pudimos guardar la foto. Probá nuevamente.');
+  const paths: string[] = [];
+  try {
+    for (const { buffer, type } of validated) {
+      const path = `incoming/${crypto.randomUUID()}.${type.split('/')[1]}`;
+      paths.push(path);
+      const { error } = await service.storage.from(BUCKET_PENDING).upload(path, buffer, {
+        contentType: type, cacheControl: '3600', upsert: false
+      });
+      if (error) throw new Error('No pudimos guardar las fotos. Probá nuevamente.');
+    }
+  } catch (error) {
+    await removePhotos(BUCKET_PENDING, paths);
+    throw error;
+  }
 
   const { data, error } = await service.from('postcards').insert({
     display_name: name,
     description,
     approximate_year: year,
-    image_path: path,
+    image_path: paths[0],
+    extra_image_paths: paths.slice(1),
     consent: true,
     status: 'pending'
   }).select('id').single();
   if (error) {
-    await service.storage.from(BUCKET_PENDING).remove([path]);
+    if (error.code) await removePhotos(BUCKET_PENDING, paths);
     throw new Error('No pudimos registrar el recuerdo. Probá nuevamente.');
   }
   return { ok: true, id: data.id };
@@ -162,6 +174,23 @@ async function handleToggle(body: Record<string, unknown>, req: Request) {
   return { ok: true, reacted: Boolean(reacted), reaction_count: data.reaction_count };
 }
 
+async function removePhotos(bucket: string, paths: string[]): Promise<boolean> {
+  if (!paths.length) return true;
+  const storage = service.storage.from(bucket);
+  const first = await storage.remove(paths);
+  if (!first.error) return true;
+  const retry = await storage.remove(paths);
+  if (retry.error) console.error('No se pudieron eliminar fotos de Storage', bucket, paths, retry.error.message);
+  return !retry.error;
+}
+
+async function removePostcardPhotos(pending: string[], published: string[]) {
+  const results = await Promise.all([removePhotos(BUCKET_PENDING, pending), removePhotos(BUCKET_PUBLISHED, published)]);
+  return results.every(Boolean)
+    ? { ok: true }
+    : { ok: true, warning: 'Se actualizó la postal, pero quedaron fotos por retirar del almacenamiento.' };
+}
+
 async function adminAction(body: Record<string, unknown>, req: Request) {
   await requireAdmin(req);
   const action = String(body.action || '');
@@ -171,54 +200,88 @@ async function adminAction(body: Record<string, unknown>, req: Request) {
   const { data: postcard, error: readError } = await service.from('postcards').select('*').eq('id', id).maybeSingle();
   if (readError || !postcard) throw new Error('No encontramos esa postal.');
 
+  const pending: string[] = [postcard.image_path, ...postcard.extra_image_paths];
+  const published: string[] = postcard.published_image_path
+    ? [postcard.published_image_path, ...postcard.extra_published_image_paths]
+    : [];
+  const now = new Date().toISOString();
+
+  // Prevent two moderators from overwriting a newer approval or photo removal.
+  const matchVersion = (query: ReturnType<ReturnType<typeof service.from>['update']>) => {
+    const row = query.eq('id', id).eq('status', postcard.status);
+    return postcard.reviewed_at === null ? row.is('reviewed_at', null) : row.eq('reviewed_at', postcard.reviewed_at);
+  };
+
   if (action === 'approve') {
     if (postcard.status === 'approved') return { ok: true };
-    const extension = postcard.image_path.split('.').pop() || 'jpg';
-    const targetPath = `approved/${id}.${extension}`;
-    const { error: copyError } = await service.storage.from(BUCKET_PENDING).copy(postcard.image_path, targetPath, { destinationBucket: BUCKET_PUBLISHED });
-    if (copyError && !String(copyError.message).toLowerCase().includes('already')) throw new Error('No pudimos publicar la fotografía.');
-    const now = new Date().toISOString();
-    const { error: updateError } = await service.from('postcards').update({
+    const targets: string[] = [];
+    const folder = `approved/${id}/${crypto.randomUUID()}`;
+    for (const [index, path] of pending.entries()) {
+      const target = `${folder}/${index + 1}.${path.split('.').pop() || 'jpg'}`;
+      targets.push(target);
+      const { error } = await service.storage.from(BUCKET_PENDING).copy(path, target, { destinationBucket: BUCKET_PUBLISHED });
+      if (error) {
+        await removePhotos(BUCKET_PUBLISHED, targets);
+        throw new Error('No pudimos publicar todas las fotos. Probá nuevamente.');
+      }
+    }
+    const { data, error } = await matchVersion(service.from('postcards').update({
       status: 'approved',
-      published_image_path: targetPath,
+      published_image_path: targets[0],
+      extra_published_image_paths: targets.slice(1),
       reviewed_at: now,
       published_at: now
-    }).eq('id', id);
-    if (updateError) {
-      await service.storage.from(BUCKET_PUBLISHED).remove([targetPath]);
-      throw new Error('No pudimos publicar la postal.');
+    })).select('id').maybeSingle();
+    if (error || !data) {
+      if (!error || error.code) await removePhotos(BUCKET_PUBLISHED, targets);
+      throw new Error('No pudimos publicar la postal. Actualizá el panel e intentá de nuevo.');
     }
-    await service.storage.from(BUCKET_PENDING).remove([postcard.image_path]);
     return { ok: true };
   }
 
   if (action === 'reject') {
-    const { error } = await service.from('postcards').update({ status: 'rejected', published_image_path: null, reviewed_at: new Date().toISOString(), published_at: null }).eq('id', id);
-    if (error) throw new Error('No pudimos rechazar la postal.');
-    if (postcard.published_image_path) {
-      const { error: removalError } = await service.storage.from(BUCKET_PUBLISHED).remove([postcard.published_image_path]);
-      if (removalError) throw new Error('Postal rechazada, pero la foto no se pudo retirar del almacenamiento. Probá eliminarla desde el panel.');
+    if (postcard.status === 'rejected') return { ok: true };
+    for (const [index, path] of published.entries()) {
+      // Older approvals removed the private copy. Restore it before withdrawing the public one.
+      const { error } = await service.storage.from(BUCKET_PUBLISHED).copy(path, pending[index], { destinationBucket: BUCKET_PENDING });
+      if (error && !/already exists|duplicate/i.test(error.message)) throw new Error('No pudimos conservar la copia privada de una foto.');
     }
-    return { ok: true };
+    const { data, error } = await matchVersion(service.from('postcards').update({
+      status: 'rejected', published_image_path: null, extra_published_image_paths: [], reviewed_at: now, published_at: null
+    })).select('id').maybeSingle();
+    if (error || !data) throw new Error('No pudimos rechazar la postal. Actualizá el panel e intentá de nuevo.');
+    return removePostcardPhotos([], published);
   }
 
   if (action === 'delete') {
-    const { error: pendingRemovalError } = await service.storage.from(BUCKET_PENDING).remove([postcard.image_path]);
-    if (pendingRemovalError) throw new Error('No pudimos eliminar la foto pendiente.');
-    if (postcard.published_image_path) {
-      const { error: publishedRemovalError } = await service.storage.from(BUCKET_PUBLISHED).remove([postcard.published_image_path]);
-      if (publishedRemovalError) throw new Error('No pudimos retirar la foto publicada.');
-    }
-    const { error } = await service.from('postcards').delete().eq('id', id);
-    if (error) throw new Error('No pudimos eliminar la postal.');
-    return { ok: true };
+    const { data, error } = await matchVersion(service.from('postcards').delete()).select('id').maybeSingle();
+    if (error || !data) throw new Error('No pudimos eliminar la postal. Actualizá el panel e intentá de nuevo.');
+    return removePostcardPhotos(pending, published);
+  }
+
+  if (action === 'delete-photo') {
+    const paths = published.length ? published : pending;
+    const index = paths.findIndex(path => path === body.path);
+    if (index === -1) throw new Error('La foto ya no está en esta postal. Actualizá el panel.');
+    if (paths.length === 1) throw new Error('Para eliminar la última foto, eliminá la postal completa.');
+    const removedPending = pending.splice(index, 1);
+    const removedPublished = published.length ? published.splice(index, 1) : [];
+    const { data, error } = await matchVersion(service.from('postcards').update({
+      image_path: pending[0],
+      extra_image_paths: pending.slice(1),
+      published_image_path: published[0] ?? null,
+      extra_published_image_paths: published.slice(1),
+      reviewed_at: now
+    })).select('id').maybeSingle();
+    if (error || !data) throw new Error('No pudimos quitar la foto. Actualizá el panel e intentá de nuevo.');
+    return removePostcardPhotos(removedPending, removedPublished);
   }
 
   if (action === 'edit') {
     const description = String(body.description || '').trim();
     const displayName = String(body.display_name || '').trim();
     const yearValue = body.approximate_year === '' || body.approximate_year === null ? null : Number(body.approximate_year);
-    if (!description || description.length > 200 || !displayName || displayName.length > 60) throw new Error('Revisá la descripción y el nombre.');
+    if (!description || description.length > 300 || !displayName || displayName.length > 60) throw new Error('Revisá la descripción y el nombre.');
     if (yearValue !== null && (!Number.isInteger(yearValue) || yearValue < 1900 || yearValue > 2100)) throw new Error('El año no es válido.');
     const { error } = await service.from('postcards').update({ description, display_name: displayName, approximate_year: yearValue }).eq('id', id);
     if (error) throw new Error('No pudimos guardar los cambios.');
@@ -232,7 +295,7 @@ Deno.serve(async req => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: headersFor(origin) });
   if (req.method !== 'POST') return respond({ ok: false, error: 'Método no permitido.' }, 405, origin);
   const contentLength = Number(req.headers.get('content-length') || 0);
-  if (contentLength > 5 * 1024 * 1024 + 64 * 1024) return respond({ ok: false, error: 'La foto supera el tamaño permitido.' }, 413, origin);
+  if (contentLength > 12 * 1024 * 1024 + 64 * 1024) return respond({ ok: false, error: 'El envío supera el tamaño permitido.' }, 413, origin);
   try {
     const contentType = req.headers.get('content-type') || '';
     if (contentType.includes('multipart/form-data')) {
@@ -243,7 +306,7 @@ Deno.serve(async req => {
     const body = await req.json() as Record<string, unknown>;
     if (body.action === 'toggle') return respond(await handleToggle(body, req), 200, origin);
     if (body.action === 'reaction-state') return respond(await handleReactionState(body, req), 200, origin);
-    if (body.action === 'approve' || body.action === 'reject' || body.action === 'delete' || body.action === 'edit') {
+    if (body.action === 'approve' || body.action === 'reject' || body.action === 'delete' || body.action === 'delete-photo' || body.action === 'edit') {
       return respond(await adminAction(body, req), 200, origin);
     }
     return respond({ ok: false, error: 'Acción no disponible.' }, 400, origin);

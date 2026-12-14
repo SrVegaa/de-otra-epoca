@@ -82,25 +82,45 @@ async function renderPostcards(items){
   const card=document.createElement('article');card.className='admin-card status-'+p.status+' postcard-admin-card';
   const top=document.createElement('div');top.className='admin-card-title';const h=document.createElement('h3');h.textContent=p.display_name||'Postal sin nombre';const kind=document.createElement('small');kind.textContent='POSTAL · '+label(p.status).toUpperCase();top.append(h,kind);
   const metaLine=document.createElement('p');metaLine.className='admin-card-meta';metaLine.textContent='Recibida el '+date(p.created_at)+(p.approximate_year?' · Año aproximado: '+p.approximate_year:'');
-  const image=document.createElement('img');image.className='postcard-admin-image';image.alt='Fotografía enviada por '+(p.display_name||'un visitante');image.loading='lazy';
-  if(p.status==='approved'&&p.published_image_path) image.src=sb.storage.from('postcards-published').getPublicUrl(p.published_image_path).data.publicUrl;
-  else {const signed=await sb.storage.from('postcards-pending').createSignedUrl(p.image_path,600);image.src=signed.data?.signedUrl||''}
+  const published=p.status==='approved';
+  const paths=published?[p.published_image_path,...p.extra_published_image_paths]:[p.image_path,...p.extra_image_paths];
+  const photos=document.createElement('div');photos.className='postcard-admin-gallery';
+  const bucket=sb.storage.from(published?'postcards-published':'postcards-pending');
+  const signed=published?null:await bucket.createSignedUrls(paths,600);
+  paths.forEach((path,index)=>{
+   const figure=document.createElement('figure');
+   const url=published?bucket.getPublicUrl(path).data.publicUrl:signed.data?.[index]?.signedUrl;
+   if(url){
+    const link=document.createElement('a');link.href=url;link.target='_blank';link.rel='noopener';
+    const image=document.createElement('img');image.alt=`Ampliar foto ${index+1} de ${p.display_name}`;image.loading='lazy';image.src=url;
+    link.append(image);figure.append(link);
+   }else{
+    figure.textContent=`No se pudo cargar la foto ${index+1}.`;
+   }
+   if(paths.length>1){
+    const removePhoto=document.createElement('button');removePhoto.type='button';removePhoto.className='reject';
+    removePhoto.textContent=`Eliminar foto ${index+1}`;
+    removePhoto.onclick=()=>{if(confirm('¿Eliminar esta foto de la postal?'))postcardAction(p.id,'delete-photo',{path},removePhoto)};
+    figure.append(removePhoto);
+   }
+   photos.append(figure);
+  });
   const fields=document.createElement('div');fields.className='postcard-admin-fields';
   const name=document.createElement('input');name.value=p.display_name||'';name.maxLength=60;name.setAttribute('aria-label','Nombre o apodo');
   const year=document.createElement('input');year.type='number';year.min='1900';year.max='2100';year.placeholder='Año aproximado';year.value=p.approximate_year||'';year.setAttribute('aria-label','Año aproximado');
-  const body=document.createElement('textarea');body.value=p.description||'';body.maxLength=200;body.setAttribute('aria-label','Descripción de la postal');
+  const body=document.createElement('textarea');body.value=p.description||'';body.maxLength=300;body.setAttribute('aria-label','Descripción de la postal');
   fields.append(name,year,body);
   const actions=document.createElement('div');actions.className='admin-actions postcard-admin-actions';
   const save=document.createElement('button');save.className='approve';save.textContent='Guardar cambios';save.onclick=()=>postcardAction(p.id,'edit',{display_name:name.value,approximate_year:year.value,description:body.value},save);
   const approve=document.createElement('button');approve.className='approve';approve.textContent=p.status==='approved'?'Publicada':'✓ Aprobar y publicar';approve.disabled=p.status==='approved';approve.onclick=()=>postcardAction(p.id,'approve',{},approve);
   const reject=document.createElement('button');reject.className='reject';reject.textContent=p.status==='rejected'?'Rechazada':'× Rechazar';reject.disabled=p.status==='rejected';reject.onclick=()=>postcardAction(p.id,'reject',{},reject);
-  const remove=document.createElement('button');remove.className='reject';remove.textContent='Eliminar postal';remove.onclick=()=>{if(confirm('¿Eliminar esta fotografía y su descripción? Esta acción no se puede deshacer.'))postcardAction(p.id,'delete',{},remove)};
-  actions.append(save,approve,reject,remove);card.append(top,metaLine,image,fields,actions);postcardList.append(card);
+  const remove=document.createElement('button');remove.className='reject';remove.textContent='Eliminar postal';remove.onclick=()=>{if(confirm('¿Eliminar esta postal y todas sus fotos? Esta acción no se puede deshacer.'))postcardAction(p.id,'delete',{},remove)};
+  actions.append(save,approve,reject,remove);card.append(top,metaLine,photos,fields,actions);postcardList.append(card);
  }
 }
 async function postcardAction(id,action,fields,button){
  button.disabled=true;message(action==='delete'?'Eliminando postal…':'Guardando postal…');
- try{const{data,error}=await sb.functions.invoke('postcards',{body:{action,id,...fields}});if(error||!data?.ok){let detail=data?.error||error?.message||'No se pudo guardar la postal.';try{if(error?.context instanceof Response){const body=await error.context.clone().json();detail=body?.error||detail}}catch{}throw new Error(detail)}await load();message(action==='approve'?'Postal aprobada y publicada.':action==='reject'?'Postal rechazada.':action==='delete'?'Postal eliminada.':'Cambios guardados.')}catch(e){message('No se pudo guardar: '+e.message)}finally{button.disabled=false}
+ try{const{data,error}=await sb.functions.invoke('postcards',{body:{action,id,...fields}});if(error||!data?.ok){let detail=data?.error||error?.message||'No se pudo guardar la postal.';try{if(error?.context instanceof Response){const body=await error.context.clone().json();detail=body?.error||detail}}catch{}throw new Error(detail)}await load();message(data.warning || (action==='approve'?'Postal aprobada y publicada.':action==='reject'?'Postal rechazada.':action==='delete'?'Postal eliminada.':action==='delete-photo'?'Foto eliminada.':'Cambios guardados.'))}catch(e){message('No se pudo guardar: '+e.message)}finally{button.disabled=false}
 }
 function buttons(handler,current){const actions=document.createElement('div');actions.className='admin-actions';[['approved','✓ Aprobar y publicar'],['rejected','× Rechazar']].forEach(([next,text])=>{const b=document.createElement('button');b.textContent=text;b.className=next==='approved'?'approve':'reject';if(current===next)b.classList.add('selected');b.onclick=()=>handler(next,b);actions.appendChild(b)});return actions}
 async function reviewStory(s,edited,next,button){

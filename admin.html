@@ -12,6 +12,12 @@
 .admin-login-only .admin-login-card{width:min(520px,100%);background:#fff;color:#172033;border:1px solid #cbd5e1;box-shadow:0 24px 70px rgba(0,0,0,.35)}
 .admin-own-form{display:grid;gap:14px;margin-top:18px}.admin-own-form label{display:grid;gap:6px;font-weight:700}.admin-own-form input,.admin-own-form textarea{width:100%;box-sizing:border-box;padding:12px;border:1px solid #cbd5e1;border-radius:8px;font:inherit}.admin-own-form textarea{min-height:220px;resize:vertical}.admin-photo-strip{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}.admin-photo-strip figure{margin:0;width:120px}.admin-photo-strip img{display:block;width:120px;height:90px;object-fit:cover;border-radius:8px;border:1px solid #cbd5e1}.admin-photo-strip figcaption{font-size:11px;color:#64748b;margin-top:4px}.admin-own-list{margin-top:18px}.admin-form-note{font-size:13px;color:#64748b}
 </style>
+  <style>
+    .postcard-admin-gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr));gap:12px}
+    .postcard-admin-gallery figure{margin:0;min-width:0}
+    .postcard-admin-gallery img{display:block;width:100%;height:140px;object-fit:contain}
+    .postcard-admin-gallery button{margin-top:6px}
+  </style>
 </head>
 <body class="admin-page">
   <section id="admin-login" class="admin-login-screen admin-login-only">
@@ -149,6 +155,6 @@
       </div>
     </main>
   </div>
-  <script type="module" src="admin.js?v=9"></script>
+  <script type="module" src="admin.js?v=10"></script>
 </body>
 </html>
